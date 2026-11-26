@@ -1,0 +1,248 @@
+### ============================================================================
+### 地质建模供数接口 —— 试跑请求集
+### 适用：VS Code REST Client / JetBrains HTTP Client（或照抄成 curl）
+###
+### 推荐顺序从上到下执行；第 0 步会清空旧演示数据（需 ALLOW_RESET=1，
+### 仓库的 docker-compose.yml 已默认开启），因此下面写死的版号是确定的：
+###   米1: S1 -> v1；加复测 S1R -> v2；撤销 S1R -> v3；撤销 S1 -> v4
+###   米2: S2A -> v1(缺测)；+S2B -> v2(加权5.0)；更正 S2B -> v3(加权6.0)
+###   米3: S3 -> v1；+R3A -> v2；+R3B -> v3(冲突)
+### ============================================================================
+
+@baseUrl = http://127.0.0.1:8000
+
+### 0) 【可选】重置演示库（docker compose 已开 ALLOW_RESET=1；正式环境默认关闭）
+POST {{baseUrl}}/admin/reset
+
+### 1) 健康检查
+GET {{baseUrl}}/health
+
+### 2) 建档：单孔 ZK-001、单指标 Au、整米孔深 3 米（0..300 cm）
+POST {{baseUrl}}/archive
+Content-Type: application/json
+
+{
+  "hole_code": "ZK-001",
+  "indicator_code": "Au",
+  "total_depth_m": 3
+}
+
+### 2b) 查看档案
+GET {{baseUrl}}/archive
+
+### ---------------------------------------------------------------------------
+### 3) 新增原测 S1：0..100cm，品位 2.0  => 米1 出 v1
+### ---------------------------------------------------------------------------
+POST {{baseUrl}}/assays
+Content-Type: application/json
+
+{
+  "seg_no": "S1",
+  "start_cm": 0,
+  "end_cm": 100,
+  "grade": 2.0,
+  "kind": "original"
+}
+
+### 4) 新增原测 S2A：100..150cm，品位 4.0 => 米2 v1，后半米缺测（异常版）
+POST {{baseUrl}}/assays
+Content-Type: application/json
+
+{
+  "seg_no": "S2A",
+  "start_cm": 100,
+  "end_cm": 150,
+  "grade": 4.0,
+  "kind": "original"
+}
+
+### 5) 新增原测 S2B：150..200cm，品位 6.0 => 米2 v2，段长加权 5.0
+POST {{baseUrl}}/assays
+Content-Type: application/json
+
+{
+  "seg_no": "S2B",
+  "start_cm": 150,
+  "end_cm": 200,
+  "grade": 6.0,
+  "kind": "original"
+}
+
+### 6) 新增原测 S3：200..300cm，品位 4.0 => 米3 v1
+POST {{baseUrl}}/assays
+Content-Type: application/json
+
+{
+  "seg_no": "S3",
+  "start_cm": 200,
+  "end_cm": 300,
+  "grade": 4.0,
+  "kind": "original"
+}
+
+### 7) 查询所有待处理米段的最新内容与版号（此时 3 条）
+GET {{baseUrl}}/supply/pending
+
+### 8) 查看米2：加权品位 + 采用样段 + 各自计入区间
+GET {{baseUrl}}/supply/meters/2
+
+### ---------------------------------------------------------------------------
+### 9) 【复测】新增 S1R，与 S1 同段，品位 3.0，kind=retest
+###    复测优先 => 米1 内容变化，换 v2 并重新成为待处理
+###    kind 也可以直接写中文 "复测"
+### ---------------------------------------------------------------------------
+POST {{baseUrl}}/assays
+Content-Type: application/json
+
+{
+  "seg_no": "S1R",
+  "start_cm": 0,
+  "end_cm": 100,
+  "grade": 3.0,
+  "kind": "retest"
+}
+
+### 10) 【旧版确认 / 关键】地质建模员迟到地确认 v1 —— 期望 409 stale_version，
+###     响应给出 latest_version=2、pending_version=2，v2 不会被清掉
+POST {{baseUrl}}/supply/meters/1/confirm
+Content-Type: application/json
+
+{
+  "version": 1
+}
+
+### 11) 确认被拒后再查：米1 仍是 pending=true / pending_version=2
+GET {{baseUrl}}/supply/meters/1
+
+### 12) 处理最新 v2 后确认 v2 —— 期望 200 confirmed，待处理清除
+POST {{baseUrl}}/supply/meters/1/confirm
+Content-Type: application/json
+
+{
+  "version": 2
+}
+
+### 13) 重复确认 v2 —— 期望 200 already_confirmed（幂等）
+POST {{baseUrl}}/supply/meters/1/confirm
+Content-Type: application/json
+
+{
+  "version": 2
+}
+
+### 14) 迟到的 v1 确认再来一次 —— 仍然 409，不改变任何状态
+POST {{baseUrl}}/supply/meters/1/confirm
+Content-Type: application/json
+
+{
+  "version": 1
+}
+
+### ---------------------------------------------------------------------------
+### 15) 【更正】把 S2B 品位 6.0 改成 8.0（也可同时改 start_cm/end_cm/kind）
+###     米2 加权值 5.0 -> 6.0，换 v3
+### ---------------------------------------------------------------------------
+PUT {{baseUrl}}/assays/S2B
+Content-Type: application/json
+
+{
+  "grade": 8.0
+}
+
+### ---------------------------------------------------------------------------
+### 16) 【撤销】撤销复测 S1R => 深度回落到原测 S1/2.0
+###     相对当前最新 v2(3.0) 内容有变 => 米1 换 v3 并再次待处理（需重导回落值）
+### ---------------------------------------------------------------------------
+POST {{baseUrl}}/assays/S1R/cancel
+Content-Type: application/json
+
+{
+  "reason": "复测流程作废"
+}
+
+### 17) 【撤销】再撤销原测 S1 => 米1 整米缺测，换 v4，
+###     status=abnormal，missing=[[0,100]]，action=withdraw_old_value（撤下旧值）
+POST {{baseUrl}}/assays/S1/cancel
+
+### ---------------------------------------------------------------------------
+### 18) 【冲突准备】加复测 R3A [220,260) 品位 9 => 米3 仍可出品位，换 v2
+### ---------------------------------------------------------------------------
+POST {{baseUrl}}/assays
+Content-Type: application/json
+
+{
+  "seg_no": "R3A",
+  "start_cm": 220,
+  "end_cm": 260,
+  "grade": 9.0,
+  "kind": "复测"
+}
+
+### 19) 【冲突】再加一条复测 R3B [240,280) 品位 7
+###     [240,260) 上有两条并列最高的复测 => 冲突；
+###     米3 换 v3，abnormal，conflicts 列出区间与两个候选样段，提示撤旧
+### ---------------------------------------------------------------------------
+POST {{baseUrl}}/assays
+Content-Type: application/json
+
+{
+  "seg_no": "R3B",
+  "start_cm": 240,
+  "end_cm": 280,
+  "grade": 7.0,
+  "kind": "retest"
+}
+
+### 20) 最终待处理：米1 v4 撤旧 / 米2 v3 重导 / 米3 v3 撤旧
+GET {{baseUrl}}/supply/pending
+
+### 21) 米1 的完整版本历史（v1..v4，旧版内容仍可追溯）
+GET {{baseUrl}}/supply/meters/1/versions
+
+### 22) 全部米段最新状态总览
+GET {{baseUrl}}/supply/meters
+
+### 23) 化验列表（可加 ?status=active / canceled 过滤）
+GET {{baseUrl}}/assays?status=all
+
+### ============================================================================
+### 可选实验：品位相同但采用样段变了，也必须换版
+### 先执行第 0 步重置，然后执行下面整段（孔深 1 米）：
+### ============================================================================
+
+### X1) 建档 1 米
+POST {{baseUrl}}/archive
+Content-Type: application/json
+
+{
+  "hole_code": "ZK-SAME",
+  "indicator_code": "Cu",
+  "total_depth_m": 1
+}
+
+### X2) 原测 A，品位 5.0 => v1
+POST {{baseUrl}}/assays
+Content-Type: application/json
+
+{
+  "seg_no": "A",
+  "start_cm": 0,
+  "end_cm": 100,
+  "grade": 5.0,
+  "kind": "original"
+}
+
+### X3) 复测 B，同区间同品位 5.0 => 品位没变，但 adopted 从 A 变 B => v2
+POST {{baseUrl}}/assays
+Content-Type: application/json
+
+{
+  "seg_no": "B",
+  "start_cm": 0,
+  "end_cm": 100,
+  "grade": 5.0,
+  "kind": "retest"
+}
+
+### X4) 查询：version=2、grade=5.0、adopted[0].seg_no=B
+GET {{baseUrl}}/supply/meters/1

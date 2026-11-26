@@ -1,0 +1,290 @@
+=== 0. 重置演示数据（http://127.0.0.1:8012）===
+  ✅ 重置成功
+
+=== 1. 健康检查 + 建档：ZK-DEMO / Au / 3 米 ===
+  ✅ GET /health = 200
+  ✅ 建档 201
+
+—— 档案 ——
+{
+  "id": 1,
+  "hole_code": "ZK-DEMO",
+  "indicator_code": "Au",
+  "total_depth_m": 3,
+  "created_at": "2026-11-26 14:27:29",
+  "depth_cm": 300
+}
+
+=== 2. 新增原测化验（厘米，[起,止)）===
+  ✅ 新增 S1 [0,100) grade=2.0 -> 201
+  ✅ S1 触发换版 {1: 1}
+  ✅ 新增 S2A [100,150) grade=4.0 -> 201
+  ✅ S2A 触发换版 {2: 1}
+  ✅ 新增 S2B [150,200) grade=6.0 -> 201
+  ✅ S2B 触发换版 {2: 2}
+  ✅ 新增 S3 [200,300) grade=4.0 -> 201
+  ✅ S3 触发换版 {3: 1}
+  ✅ 当前 3 个米段待处理
+
+—— 待处理列表（首次供数内容） ——
+{
+  "hole_code": "ZK-DEMO",
+  "indicator_code": "Au",
+  "count": 3,
+  "items": [
+    {
+      "meter_no": 1,
+      "start_cm": 0,
+      "end_cm": 100,
+      "hole_code": "ZK-DEMO",
+      "indicator_code": "Au",
+      "status": "ok",
+      "grade": 2.0,
+      "adopted": [
+        {
+          "seg_no": "S1",
+          "kind": "original",
+          "kind_label": "原测",
+          "grade": 2.0,
+          "length_cm": 100,
+          "intervals": [
+            [
+              0,
+              100
+            ]
+          ]
+        }
+      ],
+      "missing": [],
+      "conflicts": [],
+      "missing_length_cm": 0,
+      "conflict_length_cm": 0,
+      "action": "export_grade",
+      "advisory": "整米无缺测、无冲突：按本版加权品位供数；若米段已在待处理列表，请重导该米。",
+      "version": 1,
+      "published_at": "2026-11-26 14:27:29"
+    },
+    {
+      "meter_no": 2,
+      "start_cm": 100,
+      "end_cm": 200,
+      "hole_code": "ZK-DEMO",
+      "indicator_code": "Au",
+      "status": "ok",
+      "grade": 5.0,
+      "adopted": [
+        {
+          "seg_no": "S2A",
+          "kind": "original",
+          "kind_label": "原测",
+          "grade": 4.0,
+          "length_cm": 50,
+          "intervals": [
+            [
+              100,
+              150
+            ]
+          ]
+        },
+        {
+          "seg_no": "S2B",
+          "kind": "original",
+          "kind_label": "原测",
+          "grade": 6.0,
+          "length_cm": 50,
+          "intervals": [
+            [
+              150,
+              200
+            ]
+          ]
+        }
+      ],
+      "missing": [],
+      "conflicts": [],
+      "missing_length_cm": 0,
+      "conflict_length_cm": 0,
+      "action": "export_grade",
+      "advisory": "整米无缺测、无冲突：按本版加权品位供数；若米段已在待处理列表，请重导该米。",
+      "version": 2,
+      "published_at": "2026-11-26 14:27:29"
+    },
+    {
+
+  ...（已截断）
+  ✅ 米1 首版 v1 / grade 2.0
+
+=== 3. 复测：新增 S1R 覆盖同一米，grade=3.0（retest 优先）===
+  ✅ 复测新增 201
+  ✅ 只有米1换 v2
+  ✅ 米1 采用复测 S1R、grade=3.0、仍待处理 v2
+
+=== 4. 迟到的旧版确认：拿 v1 来确认，必须被拒且不能清掉 v2 ===
+
+—— 旧版 v1 确认响应 ——
+{
+  "detail": {
+    "code": "stale_version",
+    "message": "迟到的旧版确认（version=1）不能清除新版：米段 1 当前最新版为 v2、待处理版为 v2",
+    "meter_no": 1,
+    "confirmed_version": 1,
+    "latest_version": 2,
+    "pending_version": 2
+  }
+}
+  ✅ 旧版确认返回 409 / stale_version
+  ✅ 拒绝后米1 仍是 v2 待处理
+
+=== 5. 新版 v2 确认 -> 待处理清除；重复确认幂等 ===
+  ✅ 确认 v2 成功
+  ✅ 重复确认 v2 -> already_confirmed
+  ✅ 此时迟到的 v1 仍为 409
+
+=== 6. 更正：S2B 品位 6 -> 8，米2 加权 5.0 -> 6.0 并换 v3 ===
+  ✅ 更正 200
+  ✅ 米2 换 v3
+  ✅ 米2 grade=6.0
+
+—— 米2 最新内容（注意采用样段与计入区间） ——
+{
+  "meter_no": 2,
+  "start_cm": 100,
+  "end_cm": 200,
+  "hole_code": "ZK-DEMO",
+  "indicator_code": "Au",
+  "status": "ok",
+  "grade": 6.0,
+  "adopted": [
+    {
+      "seg_no": "S2A",
+      "kind": "original",
+      "kind_label": "原测",
+      "grade": 4.0,
+      "length_cm": 50,
+      "intervals": [
+        [
+          100,
+          150
+        ]
+      ]
+    },
+    {
+      "seg_no": "S2B",
+      "kind": "original",
+      "kind_label": "原测",
+      "grade": 8.0,
+      "length_cm": 50,
+      "intervals": [
+        [
+          150,
+          200
+        ]
+      ]
+    }
+  ],
+  "missing": [],
+  "conflicts": [],
+  "missing_length_cm": 0,
+  "conflict_length_cm": 0,
+  "action": "export_grade",
+  "advisory": "整米无缺测、无冲突：按本版加权品位供数；若米段已在待处理列表，请重导该米。",
+  "version": 3,
+  "published_at": "2026-11-26 14:27:30",
+  "pending": true,
+  "pending_version": 3,
+  "confirmed_version": null
+}
+
+=== 7. 撤销复测 S1R：回落到 S1，内容相对 v2 又变 -> v3 重新待处理 ===
+  ✅ 撤销 S1R 200
+  ✅ 米1 换 v3
+  ✅ 回落到 S1 / grade 2.0 / v3 待处理
+
+=== 8. 撤销原测 S1：整米缺测 -> v4 异常，提示撤下旧值 ===
+  ✅ 撤销 S1 200
+  ✅ 米1 换 v4
+  ✅ 米1 abnormal / missing=[0,100) / withdraw_old_value
+
+—— 米1 异常供数内容（撤旧提示） ——
+{
+  "meter_no": 1,
+  "start_cm": 0,
+  "end_cm": 100,
+  "hole_code": "ZK-DEMO",
+  "indicator_code": "Au",
+  "status": "abnormal",
+  "grade": null,
+  "adopted": [],
+  "missing": [
+    {
+      "start_cm": 0,
+      "end_cm": 100,
+      "length_cm": 100
+    }
+  ],
+  "conflicts": [],
+  "missing_length_cm": 100,
+  "conflict_length_cm": 0,
+  "action": "withdraw_old_value",
+  "advisory": "该米存在缺测或冲突，本次不出新品位；如已下发过旧品位，请撤下旧值。",
+  "version": 4,
+  "published_at": "2026-11-26 14:27:30",
+  "pending": true,
+  "pending_version": 4,
+  "confirmed_version": 2
+}
+
+=== 9. 冲突：在米3 加两条互相打架的复测 R3A/R3B ===
+  ✅ 两条复测新增均成功
+  ✅ 米3 abnormal 且冲突区间 [240,260)
+
+—— 米3 冲突内容（含并列最高的候选样段） ——
+{
+  "meter_no": 3,
+  "start_cm": 200,
+  "end_cm": 300,
+  "hole_code": "ZK-DEMO",
+  "indicator_code": "Au",
+  "status": "abnormal",
+  "grade": null,
+  "adopted": [],
+  "missing": [],
+  "conflicts": [
+    {
+      "start_cm": 240,
+      "end_cm": 260,
+      "length_cm": 20,
+      "candidates": [
+        {
+          "seg_no": "R3A",
+          "kind": "retest",
+          "kind_label": "复测",
+          "grade": 9.0
+        },
+        {
+          "seg_no": "R3B",
+          "kind": "retest",
+          "kind_label": "复测",
+          "grade": 7.0
+        }
+      ]
+    }
+  ],
+  "missing_length_cm": 0,
+  "conflict_length_cm": 20,
+  "action": "withdraw_old_value",
+  "advisory": "该米存在缺测或冲突，本次不出新品位；如已下发过旧品位，请撤下旧值。",
+  "version": 3,
+  "published_at": "2026-11-26 14:27:30",
+  "pending": true,
+  "pending_version": 3,
+  "confirmed_version": null
+}
+
+=== 10. 最终待处理清单：哪几米重导、哪几米撤旧，各是第几版 ===
+  · 米1 v4 【撤下旧值】 missing=[(0, 100)] conflict=[]
+  · 米2 v3 【重导】 grade=6.0 Au
+  · 米3 v3 【撤下旧值】 missing=[] conflict=[(240, 260)]
+  ✅ 最终待处理为 米1(v4异常)/米2(v3)/米3(v3异常)
+
+========== 结果：33 通过，0 失败 ==========

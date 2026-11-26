@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# 本地运行产生的 SQLite 数据（容器内使用命名卷）
+data/
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,31 @@
+services:
+  geo-supply:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: geo-supply:1.0.0
+    container_name: geo-supply
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库落在命名卷里，容器重建数据仍在
+      DB_PATH: /data/geo_supply.db
+      # 仅为方便试跑 demo / api-requests.http 的“第 0 步重置”。
+      # 放到正式或共享环境时改成 "0"（或删掉这行，默认即关闭）。
+      ALLOW_RESET: "1"
+    volumes:
+      - geo-supply-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  geo-supply-data:

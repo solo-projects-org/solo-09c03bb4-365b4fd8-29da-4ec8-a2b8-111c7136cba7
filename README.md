@@ -4,7 +4,7 @@
 FastAPI + SQLite，整米建档，厘米级深度计算，内容变化才换版，旧版确认不能清掉新版。
 
 - 交互式文档：<http://127.0.0.1:8000/docs>
-- 一键试跑脚本：[`demo/demo.py`](demo/demo.py)（纯标准库，33 项断言）
+- 一键试跑脚本：[`demo/demo.py`](demo/demo.py)（纯标准库，45 项断言）
 - 可逐条点击的请求集：[`api-requests.http`](api-requests.http)
 
 ---
@@ -27,8 +27,18 @@ FastAPI + SQLite，整米建档，厘米级深度计算，内容变化才换版�
 | 查询待处理米段的最新内容和版号 | `GET /supply/pending`（或 `GET /supply`），每条直接带 `version` 与完整最新内容 |
 | 迟到的旧版确认不能清新版 | `POST /supply/meters/{n}/confirm {"version": v}` 仅当 `v == pending_version` 才清除；旧版返回 **409 `stale_version`** 且状态不变；重复确认同版幂等 |
 | 化验变动与供数状态一同生效 | 化验写入、留痕、全米重算、换版、待处理状态在**同一个 `BEGIN IMMEDIATE` 事务**，任何异常整体回滚（有注入故障的回滚测试） |
+| 单孔一次设定品位下限并划段 | `PUT/POST /segments/min-grade`；`GET /segments/min-grade` 查下限，`GET /segments` 查段 |
+| 相邻且品位不低于下限的米连成段 | 只有现行供数“出数”（`status=ok`）的米参与；未出数/异常米与低品位米都会断开分段 |
+| 查询返回各段编号与首尾米号 | `GET /segments` 返回 `segment_id / start_meter / end_meter / meter_count` |
+| 每笔化验按整笔生效后的供数重新划段 | 新增/更正/撤销在同一事务里先重算供数、再重算分段，响应带 `segment_changes` |
+| 重叠新旧段一对一继承，重叠米数之和最大 | [`app/segments.py`](app/segments.py) 用区间 DP 求最大权非交叉匹配（新旧段均在深度轴上互不重叠，正重叠边必不交叉） |
+| 并列取编号字典序更小、未继承排在最后 | 在保证总量最优的前提下按新段由浅到深逐位贪心，用同一 DP 表判定可行性 |
+| 未继承的新段发新号，退役号不再分配 | 持久单调序号 `segment_id_seq` + `segment` 表保留退役行双保险；重启后也不复用 |
+| 不枚举所有继承方案 | 复杂度 O(新段数 × 旧段数²)，没有指数级枚举 |
+| 化验、供数、分段和编号一同生效 | 三者同一 `BEGIN IMMEDIATE` 事务，任一步失败整体回滚（有注入分段写失败的回滚测试） |
+| 旧库和原供数规则照用 | 原表结构只做 `CREATE TABLE IF NOT EXISTS` 增量新增 3 张表，原接口/版本语义不变 |
 | Docker Compose 启动 | [`Dockerfile`](Dockerfile) + [`docker-compose.yml`](docker-compose.yml)，SQLite 落命名卷，带 healthcheck |
-| 附复测/撤销/旧版确认请求 | [`api-requests.http`](api-requests.http) 按顺序编号；[`demo/demo.py`](demo/demo.py) 自动试跑并断言 |
+| 附复测/撤销/旧版确认/拆段并段请求 | [`api-requests.http`](api-requests.http) 按顺序编号；[`demo/demo.py`](demo/demo.py) 自动试跑并断言 |
 
 ### 米段编号约定
 
@@ -78,7 +88,7 @@ python demo/demo.py
 
 ---
 
-## 三、三个关键操作的 curl 长这样
+## 三、关键操作的 curl
 
 ```bash
 B=http://127.0.0.1:8000
@@ -108,6 +118,29 @@ curl -s -X POST $B/assays/S1/cancel
 
 # 看待处理米段的最新内容与版号
 curl -s $B/supply/pending | python3 -m json.tool
+
+# 设定品位下限 3.0，并按现行供数划段
+curl -s -X PUT $B/segments/min-grade -H 'Content-Type: application/json' \
+  -d '{"min_grade":3.0}'
+
+# 查看高品位段（各段编号与首尾米号）
+curl -s $B/segments | python3 -m json.tool
+```
+
+### 高品位段：拆段又并段（演示）
+
+假设现行供数让米 1..3 连成一段 `[1,3]`（编号 1），对米 2 的样段做一次更正：
+
+```bash
+# 同笔更正把米2降到下限以下 -> [1,3] 拆成 [1,1] 与 [3,3]
+# 浅部新段重叠 1 米继承编号 1；深部新段重叠 1 米但无法再继承 -> 发新号 2
+curl -s -X PUT $B/assays/S2B -H 'Content-Type: application/json' -d '{"grade":1.0}'
+
+# 同笔更正再把米2升回高品位 -> 两段并成 [1,3]，编号 1 延续、编号 2 退役
+curl -s -X PUT $B/assays/S2B -H 'Content-Type: application/json' -d '{"grade":8.0}'
+
+# 查询：只剩 编号1 [1,3]；编号 2 以后也不会再分配
+curl -s $B/segments | python3 -m json.tool
 ```
 
 ---
@@ -127,7 +160,31 @@ curl -s $B/supply/pending | python3 -m json.tool
 | `GET /supply/meters/{n}` | 单米最新内容（无版本时返回隐式 v0 全缺测基线） |
 | `GET /supply/meters/{n}/versions` | 单米全部历史版本 |
 | `POST /supply/meters/{n}/confirm` | 确认某版；JSON body `{"version": n}` 或 `?version=n`；另有 `POST /supply/confirm` |
+| `PUT/POST /segments/min-grade` | **一次设定品位下限**，并按现行供数立即划段、继承编号（body `{"min_grade": 3.0}`） |
+| `GET /segments/min-grade` | 查看当前下限（`configured / min_grade`） |
+| `GET /segments` | **现行高品位段：编号 + 首尾米号** |
 | `POST /admin/reset` | 演示清库（需 `ALLOW_RESET=1`） |
+
+### 高品位段示例
+
+设定下限 `min_grade=3.0` 后，某次化验更正使 `[1,3]` 拆成 `[1,1]` 与 `[3,3]`：
+
+```json
+{
+  "configured": true, "min_grade": 3.0,
+  "segments": [
+    {"segment_id": 1, "start_meter": 1, "end_meter": 1, "meter_count": 1},
+    {"segment_id": 2, "start_meter": 3, "end_meter": 3, "meter_count": 1}
+  ],
+  "inherited": [
+    {"segment_id": 1, "start_meter": 1, "end_meter": 1,
+     "from_start_meter": 1, "from_end_meter": 3, "overlap_meters": 1}
+  ],
+  "created": [{"segment_id": 2, "start_meter": 3, "end_meter": 3}],
+  "retired": [],
+  "total_overlap_meters": 1
+}
+```
 
 ### 供数内容示例
 
@@ -185,8 +242,17 @@ curl -s $B/supply/pending | python3 -m json.tool
    某米第一次偏离基线才出 v1。之后即使内容回落到与 v1 相同，只要相对最新版
    变了就会再换新版（如撤销复测回落到原测），保证“当前供数内容”可追踪。
 6. **事务边界**：一次化验请求内完成「写 assay + 写 revision + 全孔重算 +
-   写 supply_version + 更新 meter_state」，显式 `BEGIN IMMEDIATE`，
-   出错 `ROLLBACK`。SQLite 单文件落在 `/data` 卷，重启不丢。
+   写 supply_version + 更新 meter_state + 重算高品位段/继承编号」，显式
+   `BEGIN IMMEDIATE`，出错 `ROLLBACK`。SQLite 单文件落在 `/data` 卷，重启不丢。
+7. **高品位段划段口径**：只有现行供数 `status=ok` 的米参与；品位 `>= min_grade`
+   且米号相邻才连段。未出数（无版本或异常）的米必然断开。
+8. **编号继承的最优性**：新旧段在深度轴上各自互不重叠，因此两条正重叠的继承边
+   不可能交叉 —— 最大重叠总量等价于区间上的非交叉匹配，用 DP 精确求出；
+   并列时按新段由浅到深比较数字编号（未继承视为 `+∞`，排在所有旧号之后），
+   逐位贪心取最小，同时用 DP 表保证总量仍最优。
+9. **编号不复用**：`segment_id_seq` 单调递增记录已发出的最大号，`segment` 表
+   永久保留退役行；两处取最大值 +1，即使重启或序号行异常也不会重发旧号。
+   唯一的例外是演示用的 `POST /admin/reset`（会清空全部数据）。
 
 ---
 
@@ -195,16 +261,22 @@ curl -s $B/supply/pending | python3 -m json.tool
 执行环境：Linux + Python 3.11.2（沙箱内通过 get-pip + venv 安装
 fastapi 0.165.0 / uvicorn 0.54.0 / pytest 9.2.0 / httpx 0.28.1）。
 
-- `pytest -q`：**21 passed**。覆盖跨米加权、同样段多段计入区间、
+- `pytest -q`：**40 passed**。覆盖跨米加权、同样段多段计入区间、
   复测优先、双复测冲突、原测重叠冲突、缺测合并、同品位换采用样段必换版、
   完整复测/撤销/旧版确认流程、更正换版、低优先级不换版、中文 kind、
   输入校验、越界米段、**注入供数写失败后化验与版本整体回滚**、重置开关、
-  PATCH/query 版号别名。
+  PATCH/query 版号别名；新增高品位段：划段断开规则、阈值含等号、
+  最大重叠继承、并列字典序（逐位、未继承排最后）、**DP 与穷举 2000 组随机
+  用例逐一比对**、同笔更正拆段又并段、异常米断段、阈值变更即时重划、
+  退役号不复用、**重启后编号持久且不复用**、注入分段写失败整体回滚。
 - `python3 demo/demo.py` 对真实 uvicorn 进程（临时 SQLite）：
-  **33 项断言全部通过**，完整输出见 [`demo/DEMO_OUTPUT.txt`](demo/DEMO_OUTPUT.txt)。
+  **45 项断言全部通过**，含第 11–15 步“设定下限 → 拆段 → 并段 → 查询编号”，
+  完整输出见 [`demo/DEMO_OUTPUT.txt`](demo/DEMO_OUTPUT.txt)。
 - **重启持久化实测**：写入后杀掉 uvicorn、用同一 DB 文件重启，
   `GET /supply/pending` 仍返回 `[(1,v4,abnormal),(2,v3,ok),(3,v3,abnormal)]`，
-  此时用 v1 确认米1 仍返回 `409 stale_version`。
+  此时用 v1 确认米1 仍返回 `409 stale_version`。分段同样持久：重启后
+  `GET /segments` 与下限保持原值；把编号 1 的段撤空退役后再重启、再新建段，
+  发到的是编号 2，绝不复用退役号 1。
 - `docker-compose.yml` 已用 PyYAML 解析核对，Dockerfile 基于
   `python:3.12-slim` 并固定了与自测相同的依赖版本。
 
@@ -222,3 +294,9 @@ fastapi 0.165.0 / uvicorn 0.54.0 / pytest 9.2.0 / httpx 0.28.1）。
    以保证哈希稳定；如业务要求其他精度可在 `domain.round_grade` 调整。
 5. 没有做“批量导入化验”接口；批量场景可在一个事务里循环同一 service 逻辑，
    当前每个请求独立事务。
+6. 分段接口按题意是**单孔单例**：`segment_config` 只有 `id=1` 一行；
+   若扩成多孔，需要改为按孔存下限，并给 `segment` 加孔维度。
+7. `GET /segments` 只返回当前活动段。退役段永久留在 `segment` 表里用于
+   防复用与追溯，但暂未提供“历史段列表”查询接口。
+8. 一次化验只有在其供数内容发生变化时才可能改变分段；若供数内容不变
+   （如新增被完全压住的原测），`segment_changes` 会显示段未变化，这是预期行为。

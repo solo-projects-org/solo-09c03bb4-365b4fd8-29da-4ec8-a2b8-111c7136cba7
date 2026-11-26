@@ -8,7 +8,20 @@ from typing import Any
 from fastapi import HTTPException
 
 from .domain import build_meter_content, content_hash
-from .schemas import ArchiveIn, AssayCorrectionIn, AssayIn, CancelIn, ConfirmIn
+from .schemas import (
+    ArchiveIn,
+    AssayCorrectionIn,
+    AssayIn,
+    CancelIn,
+    ConfirmIn,
+    MinGradeIn,
+)
+from .segments import (
+    OldSegment,
+    Span,
+    compute_runs,
+    plan_inheritance,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -185,6 +198,224 @@ def recompute_all(
 
 
 # --------------------------------------------------------------------------- #
+# 高品位段：划段 + 编号继承（与化验/供数同一事务）
+# --------------------------------------------------------------------------- #
+def get_min_grade(db: sqlite3.Connection) -> float | None:
+    row = db.execute("SELECT min_grade FROM segment_config WHERE id = 1").fetchone()
+    return float(row["min_grade"]) if row is not None else None
+
+
+def _current_meter_grades(
+    db: sqlite3.Connection, archive: sqlite3.Row
+) -> list[tuple[int, float | None]]:
+    """现行供数下每米的品位；未出数（无版本或异常版）为 None。"""
+    depth_m = int(archive["total_depth_m"])
+    latest = db.execute(
+        """SELECT v.meter_no, v.content_json
+             FROM supply_version v
+             JOIN meter_state s
+               ON s.meter_no = v.meter_no AND s.latest_version = v.version"""
+    ).fetchall()
+    by_meter: dict[int, float | None] = {}
+    for row in latest:
+        content = json.loads(row["content_json"])
+        grade = content.get("grade") if content.get("status") == "ok" else None
+        by_meter[int(row["meter_no"])] = (
+            float(grade) if grade is not None else None
+        )
+    return [(n, by_meter.get(n)) for n in range(1, depth_m + 1)]
+
+
+def _active_segments(db: sqlite3.Connection) -> list[OldSegment]:
+    rows = db.execute(
+        "SELECT segment_id, start_meter, end_meter FROM segment "
+        "WHERE status = 'active' ORDER BY start_meter, segment_id"
+    ).fetchall()
+    return [OldSegment(int(r["segment_id"]), int(r["start_meter"]),
+                       int(r["end_meter"])) for r in rows]
+
+
+def _next_segment_id(db: sqlite3.Connection) -> int:
+    row = db.execute("SELECT last_id FROM segment_id_seq WHERE id = 1").fetchone()
+    last = int(row["last_id"]) if row is not None else 0
+    # 双保险：退役段仍保留在 segment 表里，即便序号行缺失/落后也绝不回收旧号。
+    max_existing = db.execute(
+        "SELECT COALESCE(MAX(segment_id), 0) AS m FROM segment"
+    ).fetchone()["m"]
+    new_id = max(last, int(max_existing)) + 1
+    db.execute(
+        """INSERT INTO segment_id_seq(id, last_id) VALUES (1, ?)
+           ON CONFLICT(id) DO UPDATE SET last_id = excluded.last_id""",
+        (new_id,),
+    )
+    return new_id
+
+
+def _segment_view(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "segment_id": int(row["segment_id"]),
+        "start_meter": int(row["start_meter"]),
+        "end_meter": int(row["end_meter"]),
+        "meter_count": int(row["end_meter"]) - int(row["start_meter"]) + 1,
+    }
+
+
+def recompute_segments(
+    db: sqlite3.Connection, archive: sqlite3.Row | None = None
+) -> dict[str, Any]:
+    """按现行供数重新划段，并与当前活动段做编号继承。
+
+    必须在调用方已开启的事务中执行。继承按“重叠米数总和最大”求最优；
+    并列时按新段由浅到深比较数字编号，未继承排在所有旧号之后。
+    未被继承的旧段退役，新出现的段从持久递增序号领取新号（退役号不复用）。
+    """
+    if archive is None:
+        archive = db.execute("SELECT * FROM archive WHERE id = 1").fetchone()
+    if archive is None:
+        return {"configured": False}
+
+    min_grade = get_min_grade(db)
+    if min_grade is None:
+        # 未设定下限：不划段（若此前有活动段，说明配置被清空，统一退役）。
+        old = _active_segments(db)
+        if old:
+            db.execute(
+                "UPDATE segment SET status = 'retired', retired_at = datetime('now'), "
+                "updated_at = datetime('now') WHERE status = 'active'"
+            )
+        return {
+            "configured": False,
+            "min_grade": None,
+            "segments": [],
+            "inherited": [],
+            "created": [],
+            "retired": [
+                {"segment_id": o.segment_id, "start_meter": o.start_meter,
+                 "end_meter": o.end_meter}
+                for o in old
+            ],
+        }
+
+    grades = _current_meter_grades(db, archive)
+    spans = compute_runs(grades, min_grade)
+    old_segments = _active_segments(db)
+    plan = plan_inheritance(spans, old_segments)
+    old_by_id = {o.segment_id: o for o in old_segments}
+
+    inherited: list[dict[str, Any]] = []
+    created: list[dict[str, Any]] = []
+    inherited_ids: set[int] = set()
+
+    for span, assignment in zip(spans, plan.assignments):
+        if assignment.old_segment_id is None:
+            new_id = _next_segment_id(db)
+            db.execute(
+                """INSERT INTO segment(segment_id, start_meter, end_meter, status)
+                   VALUES (?, ?, ?, 'active')""",
+                (new_id, span.start_meter, span.end_meter),
+            )
+            created.append({"segment_id": new_id,
+                            "start_meter": span.start_meter,
+                            "end_meter": span.end_meter})
+            continue
+
+        seg_id = assignment.old_segment_id
+        inherited_ids.add(seg_id)
+        old_seg = old_by_id[seg_id]
+        moved = (old_seg.start_meter != span.start_meter
+                 or old_seg.end_meter != span.end_meter)
+        if moved:
+            db.execute(
+                """UPDATE segment
+                      SET start_meter = ?, end_meter = ?, updated_at = datetime('now')
+                    WHERE segment_id = ?""",
+                (span.start_meter, span.end_meter, seg_id),
+            )
+        inherited.append(
+            {
+                "segment_id": seg_id,
+                "start_meter": span.start_meter,
+                "end_meter": span.end_meter,
+                "from_start_meter": old_seg.start_meter,
+                "from_end_meter": old_seg.end_meter,
+                "overlap_meters": assignment.overlap_meters,
+            }
+        )
+
+    retired: list[dict[str, Any]] = []
+    for old_seg in old_segments:
+        if old_seg.segment_id in inherited_ids:
+            continue
+        db.execute(
+            """UPDATE segment
+                  SET status = 'retired', retired_at = datetime('now'),
+                      updated_at = datetime('now')
+                WHERE segment_id = ?""",
+            (old_seg.segment_id,),
+        )
+        retired.append({"segment_id": old_seg.segment_id,
+                        "start_meter": old_seg.start_meter,
+                        "end_meter": old_seg.end_meter})
+
+    rows = db.execute(
+        "SELECT * FROM segment WHERE status = 'active' ORDER BY start_meter"
+    ).fetchall()
+    return {
+        "configured": True,
+        "min_grade": min_grade,
+        "segments": [_segment_view(r) for r in rows],
+        "inherited": inherited,
+        "created": created,
+        "retired": retired,
+        "total_overlap_meters": plan.total_overlap_meters,
+    }
+
+
+def set_min_grade(db: sqlite3.Connection, data: MinGradeIn) -> dict[str, Any]:
+    """为单孔一次设定品位下限，并在同一事务里按现行供数重新划段。"""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        archive = require_archive(db)
+        db.execute(
+            """INSERT INTO segment_config(id, min_grade, updated_at)
+               VALUES (1, ?, datetime('now'))
+               ON CONFLICT(id) DO UPDATE SET
+                   min_grade = excluded.min_grade,
+                   updated_at = datetime('now')""",
+            (data.min_grade,),
+        )
+        result = recompute_segments(db, archive)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return result
+
+
+def get_min_grade_info(db: sqlite3.Connection) -> dict[str, Any]:
+    require_archive(db)
+    value = get_min_grade(db)
+    return {"configured": value is not None, "min_grade": value}
+
+
+def list_segments(db: sqlite3.Connection) -> dict[str, Any]:
+    archive = require_archive(db)
+    min_grade = get_min_grade(db)
+    rows = db.execute(
+        "SELECT * FROM segment WHERE status = 'active' ORDER BY start_meter"
+    ).fetchall()
+    items = [_segment_view(r) for r in rows]
+    return {
+        "hole_code": archive["hole_code"],
+        "indicator_code": archive["indicator_code"],
+        "configured": min_grade is not None,
+        "min_grade": min_grade,
+        "count": len(items),
+        "items": items,
+    }
+
+
+# --------------------------------------------------------------------------- #
 # 化验：新增 / 更正 / 撤销
 # --------------------------------------------------------------------------- #
 def add_assay(db: sqlite3.Connection, data: AssayIn) -> dict[str, Any]:
@@ -212,13 +443,15 @@ def add_assay(db: sqlite3.Connection, data: AssayIn) -> dict[str, Any]:
         row = db.execute("SELECT * FROM assay WHERE seg_no = ?", (data.seg_no,)).fetchone()
         _write_revision(db, data.seg_no, "add", assay_to_dict(row), reason=None)
         changes = recompute_all(db, archive)
+        segments = recompute_segments(db, archive)
         db.commit()
     except Exception:
         db.rollback()
         raise
 
     row = db.execute("SELECT * FROM assay WHERE seg_no = ?", (data.seg_no,)).fetchone()
-    return {"assay": assay_to_dict(row), "supply_changes": changes}
+    return {"assay": assay_to_dict(row), "supply_changes": changes,
+            "segment_changes": segments}
 
 
 def correct_assay(
@@ -261,13 +494,15 @@ def correct_assay(
         row = db.execute("SELECT * FROM assay WHERE seg_no = ?", (seg_no,)).fetchone()
         _write_revision(db, seg_no, "correct", assay_to_dict(row), reason=None)
         changes = recompute_all(db, archive)
+        segments = recompute_segments(db, archive)
         db.commit()
     except Exception:
         db.rollback()
         raise
 
     row = db.execute("SELECT * FROM assay WHERE seg_no = ?", (seg_no,)).fetchone()
-    return {"assay": assay_to_dict(row), "supply_changes": changes}
+    return {"assay": assay_to_dict(row), "supply_changes": changes,
+            "segment_changes": segments}
 
 
 def cancel_assay(
@@ -300,13 +535,15 @@ def cancel_assay(
         row = db.execute("SELECT * FROM assay WHERE seg_no = ?", (seg_no,)).fetchone()
         _write_revision(db, seg_no, "cancel", assay_to_dict(row), reason)
         changes = recompute_all(db, archive)
+        segments = recompute_segments(db, archive)
         db.commit()
     except Exception:
         db.rollback()
         raise
 
     row = db.execute("SELECT * FROM assay WHERE seg_no = ?", (seg_no,)).fetchone()
-    return {"assay": assay_to_dict(row), "supply_changes": changes}
+    return {"assay": assay_to_dict(row), "supply_changes": changes,
+            "segment_changes": segments}
 
 
 def list_assays(db: sqlite3.Connection, status_filter: str = "all") -> list[dict[str, Any]]:
@@ -543,6 +780,9 @@ def reset_all(db: sqlite3.Connection) -> dict[str, Any]:
             "supply_version",
             "meter_state",
             "assay",
+            "segment",
+            "segment_id_seq",
+            "segment_config",
             "archive",
         ):
             db.execute(f"DELETE FROM {table}")

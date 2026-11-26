@@ -22,6 +22,7 @@ from .schemas import (
     AssayIn,
     CancelIn,
     ConfirmIn,
+    MinGradeIn,
 )
 
 app = FastAPI(
@@ -69,6 +70,9 @@ def root() -> dict[str, Any]:
             "单米最新内容": "GET /supply/meters/{meter_no}",
             "单米版本历史": "GET /supply/meters/{meter_no}/versions",
             "确认某版已处理": "POST /supply/meters/{meter_no}/confirm（body 或 ?version=）",
+            "设定品位下限并划段": "PUT/POST /segments/min-grade",
+            "查看品位下限": "GET /segments/min-grade",
+            "高品位段列表": "GET /segments",
             "演示重置": "POST /admin/reset（需 ALLOW_RESET=1）",
         },
     }
@@ -215,6 +219,27 @@ def confirm_flat(payload: dict[str, Any], db: sqlite3.Connection = DB) -> dict[s
                     "message": "body 必须包含整数 meter_no 与 version"},
         )
     return service.confirm_meter(db, meter_no, ConfirmIn(version=version))
+
+
+# --------------------------------------------------------------------------- #
+# 高品位段（品位下限 + 编号继承）
+# --------------------------------------------------------------------------- #
+@app.put("/segments/min-grade", tags=["segments"])
+@app.post("/segments/min-grade", tags=["segments"])
+def set_min_grade(payload: MinGradeIn, db: sqlite3.Connection = DB) -> dict[str, Any]:
+    """为单孔一次设定品位下限，并按现行供数立即重新划段、继承编号。"""
+    return service.set_min_grade(db, payload)
+
+
+@app.get("/segments/min-grade", tags=["segments"])
+def get_min_grade(db: sqlite3.Connection = DB) -> dict[str, Any]:
+    return service.get_min_grade_info(db)
+
+
+@app.get("/segments", tags=["segments"])
+def list_segments(db: sqlite3.Connection = DB) -> dict[str, Any]:
+    """现行供数下的高品位段：编号 + 首尾米号。"""
+    return service.list_segments(db)
 
 
 # --------------------------------------------------------------------------- #

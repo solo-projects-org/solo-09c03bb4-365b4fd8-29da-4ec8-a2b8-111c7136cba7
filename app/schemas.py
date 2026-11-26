@@ -149,3 +149,19 @@ class ConfirmIn(BaseModel):
     @classmethod
     def _version_int(cls, v: object) -> int:
         return _strict_int(v)
+
+
+class MinGradeIn(BaseModel):
+    """高品位段划分下限：品位 >= min_grade 的相邻出数米连成一段。"""
+
+    min_grade: float = Field(..., description="品位下限（有限数值，可正可负）")
+
+    @field_validator("min_grade", mode="before")
+    @classmethod
+    def _number_only(cls, v: object) -> float:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError("min_grade 必须是数值，不接受字符串或布尔值")
+        value = float(v)
+        if not math.isfinite(value):
+            raise ValueError("min_grade 必须是有限数值")
+        return value

@@ -208,6 +208,68 @@ def main() -> int:
           [(1, 4), (2, 3), (3, 3)],
           str([(i["meter_no"], i["version"]) for i in pending["items"]]))
 
+    print("\n=== 11. 高品位段：设定下限 3.0，按现行供数立即划段 ===")
+    status, seg_body = call(base, "PUT", "/segments/min-grade", {"min_grade": 3.0})
+    check("设定下限 200", status == 200, str(seg_body))
+    # 当前现行供数：米1 v4 异常(不出数)、米2 6.0、米3 v3 异常(不出数) -> 只有米2成段
+    check("首轮划段 = [2,2] 且发号 1",
+          [(s["segment_id"], s["start_meter"], s["end_meter"])
+           for s in seg_body["segments"]] == [(1, 2, 2)],
+          str(seg_body.get("segments")))
+    show("首轮高品位段", seg_body)
+
+    print("\n=== 12. 复原供数，准备演示“同一笔更正拆段又并段” ===")
+    # 清掉米3冲突、把米1/米3 都做成高品位 -> 1..3 连成一段
+    call(base, "POST", "/assays/R3A/cancel", {"reason": "演示清理"})
+    call(base, "POST", "/assays/R3B/cancel", {"reason": "演示清理"})
+    call(base, "PUT", "/assays/S3", {"grade": 5.0})
+    status, body = call(base, "POST", "/assays", {
+        "seg_no": "H1", "start_cm": 0, "end_cm": 100, "grade": 5.0, "kind": "original"})
+    check("补米1高品位 201", status == 201, str(body))
+    status, seg_body = call(base, "GET", "/segments")
+    check("连续高品位 -> 一段 [1,3]，编号沿用 1",
+          [(s["segment_id"], s["start_meter"], s["end_meter"])
+           for s in seg_body["items"]] == [(1, 1, 3)],
+          str(seg_body.get("items")))
+    show("合并后的一段", seg_body)
+
+    print("\n=== 13. 同一笔更正把中间米2降为低品位 -> [1,3] 拆成 [1,1] 与 [3,3] ===")
+    status, body = call(base, "PUT", "/assays/S2B", {"grade": 1.0})
+    check("同笔更正 200", status == 200, str(body))
+    seg_changes = body["segment_changes"]
+    check("拆段后两段 = 编号1 [1,1]、编号2 [3,3]",
+          [(s["segment_id"], s["start_meter"], s["end_meter"])
+           for s in seg_changes["segments"]] == [(1, 1, 1), (2, 3, 3)],
+          str(seg_changes.get("segments")))
+    check("浅部新段继承旧号 1（重叠 1 米）",
+          [(x["segment_id"], x["overlap_meters"]) for x in seg_changes["inherited"]]
+          == [(1, 1)],
+          str(seg_changes.get("inherited")))
+    check("新段领到编号 2",
+          [c["segment_id"] for c in seg_changes["created"]] == [2],
+          str(seg_changes.get("created")))
+    show("拆段结果", seg_changes)
+
+    print("\n=== 14. 同一笔再更正把米2升回高品位 -> 两段又并成 [1,3] ===")
+    status, body = call(base, "PUT", "/assays/S2B", {"grade": 8.0})
+    check("同笔更正 200", status == 200, str(body))
+    seg_changes = body["segment_changes"]
+    check("并段后只有一段，编号 1 覆盖 [1,3]",
+          [(s["segment_id"], s["start_meter"], s["end_meter"])
+           for s in seg_changes["segments"]] == [(1, 1, 3)],
+          str(seg_changes.get("segments")))
+    check("编号 2 退役，编号不再复用",
+          [x["segment_id"] for x in seg_changes["retired"]] == [2],
+          str(seg_changes.get("retired")))
+    show("并段结果", seg_changes)
+
+    print("\n=== 15. 最终高品位段查询：编号 + 首尾米号 ===")
+    status, seg_body = call(base, "GET", "/segments")
+    check("GET /segments = 编号1 [1,3]",
+          [(s["segment_id"], s["start_meter"], s["end_meter"])
+           for s in seg_body["items"]] == [(1, 1, 3)],
+          str(seg_body))
+
     print(f"\n========== 结果：{PASS} 通过，{FAIL} 失败 ==========")
     return 1 if FAIL else 0
 

@@ -62,9 +62,35 @@ CREATE TABLE IF NOT EXISTS meter_state (
     updated_at        TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
+-- 单孔的高品位段下限（单例；未设置时不划段）
+CREATE TABLE IF NOT EXISTS segment_config (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    min_grade  REAL    NOT NULL,             -- 品位下限；>= 下限即为高品位
+    updated_at TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 高品位段。segment_id 一经分配即不再复用；退役段保留行以便追溯。
+CREATE TABLE IF NOT EXISTS segment (
+    segment_id  INTEGER PRIMARY KEY,
+    start_meter INTEGER NOT NULL CHECK (start_meter >= 1),
+    end_meter   INTEGER NOT NULL CHECK (end_meter >= start_meter),
+    status      TEXT    NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active', 'retired')),
+    created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+    updated_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+    retired_at  TEXT
+);
+
+-- 编号只增不减的持久序号。即使某编号对应的段已退役，重启后也不会再分配。
+CREATE TABLE IF NOT EXISTS segment_id_seq (
+    id      INTEGER PRIMARY KEY CHECK (id = 1),
+    last_id INTEGER NOT NULL DEFAULT 0 CHECK (last_id >= 0)
+);
+
 CREATE INDEX IF NOT EXISTS idx_assay_status ON assay(status);
 CREATE INDEX IF NOT EXISTS idx_revision_seg ON assay_revision(seg_no);
 CREATE INDEX IF NOT EXISTS idx_state_pending ON meter_state(pending_version);
+CREATE INDEX IF NOT EXISTS idx_segment_status ON segment(status, start_meter);
 """
 
 
